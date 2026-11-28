@@ -1,6 +1,7 @@
 package app.sprout.payments.config;
 
 import app.sprout.payments.domain.AutoPay;
+import app.sprout.payments.domain.CardTopUps;
 import app.sprout.payments.domain.Payments;
 import java.time.Clock;
 import org.slf4j.Logger;
@@ -26,12 +27,14 @@ public class PaymentsBeans {
 
         private final Payments payments;
         private final AutoPay autoPay;
+        private final CardTopUps cardTopUps;
         private final Clock clock;
         private final PaymentsProperties props;
 
-        Reconciler(Payments payments, AutoPay autoPay, Clock clock, PaymentsProperties props) {
+        Reconciler(Payments payments, AutoPay autoPay, CardTopUps cardTopUps, Clock clock, PaymentsProperties props) {
             this.payments = payments;
             this.autoPay = autoPay;
+            this.cardTopUps = cardTopUps;
             this.clock = clock;
             this.props = props;
         }
@@ -43,8 +46,10 @@ public class PaymentsBeans {
                 int deposits = payments.reconcileDeposits(before);
                 int withdrawals = payments.reconcileWithdrawals(before);
                 int debits = autoPay.reconcile(before);
-                if (deposits + withdrawals + debits > 0) {
-                    log.info("Reconciled {} deposit(s), {} withdrawal(s) and {} AutoPay debit(s)", deposits, withdrawals, debits);
+                int cards = cardTopUps.reconcilePending(before);
+                if (deposits + withdrawals + debits + cards > 0) {
+                    log.info("Reconciled {} deposit(s), {} withdrawal(s), {} AutoPay debit(s) and {} card top-up(s)",
+                            deposits, withdrawals, debits, cards);
                 }
             } catch (RuntimeException e) {
                 log.warn("Reconciliation didn't run this time: {}", e.getMessage());

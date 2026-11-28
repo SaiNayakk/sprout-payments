@@ -3,8 +3,17 @@
 Money between a customer's Sprout Bank account and their Sprout account. Payments keeps each payment's
 story; the [ledger](https://github.com/SaiNayakk/sprout-ledger) keeps the money.
 
-**Adding money** is a UPI collect request. The customer approves it in Sprout Bank with their PIN; the
-bank's signed callback credits their Sprout cash.
+**Adding money** supports two paths:
+
+- **UPI collect**: The customer approves it in Sprout Bank with their PIN; the bank's signed callback credits their
+  Sprout cash.
+- **Card top-up (cardrail / Railpay)** — optional, enabled only when `CARDRAIL_URL`, `CARDRAIL_SECRET_KEY`, and
+  `CARDRAIL_WEBHOOK_SECRET` are set. Quotes the INR -> USD conversion via Railpay/Railnet, opens a Railpay hosted
+  checkout session (`Idempotency-Key`), handles return URL reconciliation (`/v1/card-topups/{id}/return` and
+  `/v1/card-topups/{id}/sync`), verifies `Railpay-Signature` webhooks on `/internal/v1/railpay-events`, credits
+  `customer:{userId}:cash` at most once per Railpay payment id (safe under duplicate and out-of-order deliveries), and
+  debits or holds `customer:{userId}:dispute-hold` / `customer:{userId}:cash` / `customer:{userId}:dues` on refunds and
+  chargeback disputes.
 
 **Withdrawing** holds the money in the ledger first (so it can't be spent twice), asks the bank to pay
 it out, then settles the hold, or releases it if the bank refuses.

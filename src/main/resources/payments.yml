@@ -83,3 +83,11 @@ sprout:
       url: ${PAYMENTS_BANK_URL:http://127.0.0.1:8107}
       partner-key: ${BANK_SPROUT_PARTNER_KEY:dev-only-partner-key}
       webhook-secret: ${BANK_SPROUT_WEBHOOK_SECRET:dev-only-webhook-secret}
+    # Optional integration with cardrail (Railpay): off until URL and keys are configured.
+    cardrail:
+      url: ${CARDRAIL_URL:}
+      public-url: ${CARDRAIL_PUBLIC_URL:}
+      secret-key: ${CARDRAIL_SECRET_KEY:}
+      webhook-secret: ${CARDRAIL_WEBHOOK_SECRET:}
+      return-base-url: ${PAYMENTS_CARDRAIL_RETURN_BASE_URL:}
+      webhook-tolerance-seconds: ${CARDRAIL_WEBHOOK_TOLERANCE_SECONDS:300}

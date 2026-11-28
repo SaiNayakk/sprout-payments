@@ -126,6 +126,43 @@ public class Upstreams {
                 .POST(HttpRequest.BodyPublishers.ofString(write(body))));
     }
 
+    // ── cardrail (Railpay) ──────────────────────────────────────────────────
+
+    private String cardrailBase() {
+        String raw = props.cardrail().url();
+        return raw.endsWith("/") ? raw.substring(0, raw.length() - 1) : raw;
+    }
+
+    public Reply railpayQuote(long paise) {
+        return send("cardrail", HttpRequest.newBuilder(URI.create(cardrailBase() + "/v3/fx/quote?currency=inr&amount=" + paise))
+                .header("Authorization", "Bearer " + props.cardrail().secretKey()).GET());
+    }
+
+    public Reply railpayCreateCheckoutSession(long paise, String idempotencyKey, String description,
+                                              String clientReferenceId, String returnUrl) {
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("amount", paise);
+        body.put("currency", "inr");
+        body.put("description", description);
+        body.put("clientReferenceId", clientReferenceId);
+        body.put("returnUrl", returnUrl);
+        return send("cardrail", HttpRequest.newBuilder(URI.create(cardrailBase() + "/v3/checkout-sessions"))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + props.cardrail().secretKey())
+                .header("Idempotency-Key", idempotencyKey)
+                .POST(HttpRequest.BodyPublishers.ofString(write(body))));
+    }
+
+    public Reply railpayCheckoutSession(String sessionId) {
+        return send("cardrail", HttpRequest.newBuilder(URI.create(cardrailBase() + "/v3/checkout-sessions/" + sessionId))
+                .header("Authorization", "Bearer " + props.cardrail().secretKey()).GET());
+    }
+
+    public Reply railpayPayment(String paymentId) {
+        return send("cardrail", HttpRequest.newBuilder(URI.create(cardrailBase() + "/v3/payments/" + paymentId))
+                .header("Authorization", "Bearer " + props.cardrail().secretKey()).GET());
+    }
+
     // ── plumbing ─────────────────────────────────────────────────────────────
 
     private Reply send(String what, HttpRequest.Builder req) {
