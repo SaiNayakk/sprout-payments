@@ -180,8 +180,10 @@ public class CardTopUps {
         if (!enabled()) {
             return topUp;
         }
-        String payId = topUp.railpayPaymentId() != null ? topUp.railpayPaymentId() : hintPaymentId;
-        String sessId = topUp.railpaySessionId() != null ? topUp.railpaySessionId() : hintSessionId;
+        // The return URL is unauthenticated, so its session_id / payment_id are only hints and are never trusted:
+        // the payment is found through this top-up's own Railpay session, and creditCapturedPayment checks it again.
+        String payId = topUp.railpayPaymentId();
+        String sessId = topUp.railpaySessionId();
         try {
             if (payId == null && sessId != null) {
                 Reply sr = up.railpayCheckoutSession(sessId);
@@ -266,7 +268,29 @@ public class CardTopUps {
         creditCapturedPayment(found.get(), payId, data);
     }
 
+    /**
+     * A captured payment may only complete the top-up it was made for: the same Railpay checkout session, in rupees,
+     * for exactly the top-up's amount. Otherwise a cheap payment could be attached to a large unpaid top-up.
+     */
+    public static boolean paymentMatches(TopUp topUp, String payId, JsonNode payment) {
+        if (payId == null || payId.isBlank() || topUp.railpaySessionId() == null) {
+            return false;
+        }
+        if (topUp.railpayPaymentId() != null && !topUp.railpayPaymentId().equals(payId)) {
+            return false;
+        }
+        return topUp.railpaySessionId().equals(payment.path("checkoutSessionId").asText(null))
+                && "inr".equalsIgnoreCase(payment.path("currency").asText(""))
+                && payment.path("amount").canConvertToLong()
+                && payment.path("amount").asLong() == topUp.amountPaise();
+    }
+
     private void creditCapturedPayment(TopUp topUp, String payId, JsonNode paymentData) {
+        if (!paymentMatches(topUp, payId, paymentData)) {
+            log.warn("Railpay payment {} does not match card top-up {} (session, currency or amount); not crediting",
+                    payId, topUp.id());
+            return;
+        }
         Reply r = up.post("card-topup:" + payId, "Money added by card via Railpay", payId,
                 List.of(new Leg("sprout:bank", "DEBIT", topUp.amountPaise()),
                         new Leg(Payments.cash(topUp.userId()), "CREDIT", topUp.amountPaise())));
