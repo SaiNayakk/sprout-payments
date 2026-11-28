@@ -75,6 +75,11 @@ class PaymentsApiTest {
     static final AtomicInteger DEBIT_STATUS = new AtomicInteger(201);
     static final Map<String, String> DEBITS = new ConcurrentHashMap<>();         // bank reference -> amount (taken once)
     static final String SERVICE_KEY = "dev-only-service-key";
+    static final String CARDRAIL_SECRET_KEY = "sk_test_sprout_fake_key";
+    static final String CARDRAIL_WEBHOOK_SECRET = "whsec_sprout_fake_secret";
+    static final Map<String, Map<String, Object>> RAILPAY_SESSIONS = new ConcurrentHashMap<>();
+    static final Map<String, Map<String, Object>> RAILPAY_PAYMENTS = new ConcurrentHashMap<>();
+    static final AtomicInteger RAILPAY_SESSION_CREATES = new AtomicInteger();
     static final HttpServer UPSTREAMS = upstreams();
 
     @DynamicPropertySource
@@ -86,6 +91,10 @@ class PaymentsApiTest {
         r.add("sprout.payments.accounts.url", () -> base);
         r.add("sprout.payments.ledger.url", () -> base);
         r.add("sprout.payments.bank.url", () -> base);
+        r.add("sprout.payments.cardrail.url", () -> base);
+        r.add("sprout.payments.cardrail.secret-key", () -> CARDRAIL_SECRET_KEY);
+        r.add("sprout.payments.cardrail.webhook-secret", () -> CARDRAIL_WEBHOOK_SECRET);
+        r.add("sprout.payments.cardrail.return-base-url", () -> "http://127.0.0.1:8105");
     }
 
     @TestConfiguration
@@ -411,6 +420,133 @@ class PaymentsApiTest {
         assertThat(rest.path("spends")).isEmpty();
     }
 
+    // ── card top-ups (Railpay) ───────────────────────────────────────────────
+
+    ResultActions railpayEvent(String eventId, String type, Map<String, Object> data, Instant signedAt, String secret)
+            throws Exception {
+        String payload = JSON.writeValueAsString(Map.of(
+                "id", eventId,
+                "object", "event",
+                "type", type,
+                "createdAt", signedAt.toString(),
+                "data", data));
+        String sig = app.sprout.payments.domain.RailpaySignature.header(secret, signedAt.getEpochSecond(), payload);
+        return mvc.perform(post("/internal/v1/railpay-events")
+                .contentType(MediaType.APPLICATION_JSON)
+                .header("Railpay-Signature", sig)
+                .header("Railpay-Event-Id", eventId)
+                .content(payload));
+    }
+
+    @Test
+    void cardTopUpVerifiesWebhooksCreditsOnceAndHandlesDuplicateAndReturnSync() throws Exception {
+        mvc.perform(get("/v1/card-topups/config")).andExpect(status().isOk()).andExpect(MATCHES_CONTRACT)
+                .andExpect(jsonPath("$.enabled").value(true));
+
+        JsonNode quote = body(mvc.perform(get("/v1/card-topups/quote?amount=8500.00")
+                .header("X-User-Id", user.toString())).andExpect(status().isOk()).andExpect(MATCHES_CONTRACT));
+        assertThat(quote.path("inrAmount").asText()).isEqualTo("8500.00");
+        assertThat(quote.path("usdAmount").asText()).isEqualTo("102.00");
+
+        int createsBefore = RAILPAY_SESSION_CREATES.get();
+        String key = UUID.randomUUID().toString();
+        JsonNode created = body(send("/v1/card-topups", key, "8500.00")
+                .andExpect(status().isCreated()).andExpect(MATCHES_CONTRACT)
+                .andExpect(jsonPath("$.status").value("PENDING")));
+        JsonNode replay = body(send("/v1/card-topups", key, "8500.00")
+                .andExpect(status().isOk()).andExpect(MATCHES_CONTRACT));
+        assertThat(replay.path("id").asText()).isEqualTo(created.path("id").asText());
+        assertThat(RAILPAY_SESSION_CREATES.get() - createsBefore).isEqualTo(1);
+
+        String csId = created.path("railpaySessionId").asText();
+        String payId = "pay_card_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        Map<String, Object> capturedData = Map.of(
+                "id", payId,
+                "object", "payment",
+                "amount", 850_000,
+                "currency", "inr",
+                "billingAmount", 10_200,
+                "billingCurrency", "usd",
+                "conversionRate", "70120000",
+                "status", "captured",
+                "checkoutSessionId", csId);
+        RAILPAY_PAYMENTS.put(payId, capturedData);
+        RAILPAY_SESSIONS.put(csId, Map.of("id", csId, "status", "complete", "payment", payId, "paymentStatus", "captured",
+                "billingAmount", 10_200, "billingCurrency", "usd", "conversionRate", "70120000"));
+
+        // Invalid and stale signatures rejected
+        railpayEvent("evt_bad", "payment.captured", capturedData, clock.instant(), "whsec_wrong")
+                .andExpect(status().isUnauthorized()).andExpect(MATCHES_CONTRACT);
+        railpayEvent("evt_old", "payment.captured", capturedData, clock.instant().minus(Duration.ofMinutes(10)), CARDRAIL_WEBHOOK_SECRET)
+                .andExpect(status().isUnauthorized()).andExpect(MATCHES_CONTRACT);
+
+        // First webhook credits once
+        railpayEvent("evt_cap_1", "payment.captured", capturedData, clock.instant(), CARDRAIL_WEBHOOK_SECRET)
+                .andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("8500.00");
+
+        // Duplicate webhook (same event id and new event id for same payment) and return URL do not double credit
+        railpayEvent("evt_cap_1", "payment.captured", capturedData, clock.instant(), CARDRAIL_WEBHOOK_SECRET)
+                .andExpect(status().isNoContent());
+        railpayEvent("evt_cap_2", "payment.captured", capturedData, clock.instant(), CARDRAIL_WEBHOOK_SECRET)
+                .andExpect(status().isNoContent());
+        mvc.perform(get("/v1/card-topups/" + created.path("id").asText() + "/return")
+                        .queryParam("session_id", csId).queryParam("payment_id", payId))
+                .andExpect(status().isFound());
+        assertThat(available()).isEqualTo("8500.00");
+    }
+
+    @Test
+    void cardTopUpHandlesOutOfOrderRefundAndDisputeHoldAndLossThroughLedger() throws Exception {
+        JsonNode created = body(send("/v1/card-topups", UUID.randomUUID().toString(), "1000.00")
+                .andExpect(status().isCreated()).andExpect(MATCHES_CONTRACT));
+        String csId = created.path("railpaySessionId").asText();
+        String payId = "pay_ooo_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        Map<String, Object> capturedData = Map.of(
+                "id", payId, "object", "payment", "amount", 100_000, "currency", "inr",
+                "billingAmount", 1_200, "billingCurrency", "usd", "conversionRate", "70120000",
+                "status", "captured", "checkoutSessionId", csId);
+        RAILPAY_PAYMENTS.put(payId, capturedData);
+
+        // Out-of-order: refund.succeeded arrives BEFORE payment.captured webhook
+        String refundId = "re_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        railpayEvent("evt_ref_1", "refund.succeeded",
+                Map.of("id", refundId, "object", "refund", "payment", payId, "amount", 30_000, "status", "succeeded"),
+                clock.instant(), CARDRAIL_WEBHOOK_SECRET).andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("700.00");
+
+        // Late payment.captured does not double credit or overwrite net balance
+        railpayEvent("evt_cap_late", "payment.captured", capturedData, clock.instant(), CARDRAIL_WEBHOOK_SECRET)
+                .andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("700.00");
+
+        // Dispute created holds remaining cash into dispute-hold; winning releases it back
+        String dspWin = "dsp_win_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        railpayEvent("evt_dsp_1", "dispute.created",
+                Map.of("id", dspWin, "object", "dispute", "payment", payId, "amount", 50_000, "status", "needs_response"),
+                clock.instant(), CARDRAIL_WEBHOOK_SECRET).andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("200.00");
+        assertThat(rupees(BALANCES.getOrDefault("customer:" + user + ":dispute-hold", 0L))).isEqualTo("500.00");
+
+        railpayEvent("evt_dsp_2", "dispute.won",
+                Map.of("id", dspWin, "object", "dispute", "payment", payId, "amount", 50_000, "status", "won"),
+                clock.instant(), CARDRAIL_WEBHOOK_SECRET).andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("700.00");
+        assertThat(rupees(BALANCES.getOrDefault("customer:" + user + ":dispute-hold", 0L))).isEqualTo("0.00");
+
+        // Dispute lost moves held funds out to sprout:bank
+        String dspLose = "dsp_lose_" + UUID.randomUUID().toString().replace("-", "").substring(0, 8);
+        railpayEvent("evt_dsp_3", "dispute.created",
+                Map.of("id", dspLose, "object", "dispute", "payment", payId, "amount", 70_000, "status", "needs_response"),
+                clock.instant(), CARDRAIL_WEBHOOK_SECRET).andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("0.00");
+        railpayEvent("evt_dsp_4", "dispute.lost",
+                Map.of("id", dspLose, "object", "dispute", "payment", payId, "amount", 70_000, "status", "lost"),
+                clock.instant(), CARDRAIL_WEBHOOK_SECRET).andExpect(status().isNoContent());
+        assertThat(available()).isEqualTo("0.00");
+        assertThat(rupees(BALANCES.getOrDefault("customer:" + user + ":dispute-hold", 0L))).isEqualTo("0.00");
+    }
+
     // ── stand-ins ────────────────────────────────────────────────────────────
 
     static String sign(String body) throws Exception {
@@ -462,7 +598,7 @@ class PaymentsApiTest {
                     Map<String, Long> next = new java.util.HashMap<>();
                     for (JsonNode p : e.path("postings")) {
                         String account = p.path("account").asText();
-                        boolean asset = account.equals("sprout:bank");
+                        boolean asset = account.equals("sprout:bank") || account.endsWith(":dues");
                         boolean debit = p.path("side").asText().equals("DEBIT");
                         long delta = (asset == debit ? 1 : -1) * paise(p.path("amount").asText());
                         next.merge(account, BALANCES.getOrDefault(account, 0L) + delta, (a, b) -> a + delta);
@@ -528,6 +664,48 @@ class PaymentsApiTest {
                 }
                 int st = PAYOUT_STATUS.get();
                 reply(ex, st, st / 100 == 2 ? Map.of("status", "COMPLETED") : Map.of("code", "NOT_FOUND"));
+            });
+            s.createContext("/v3/fx/quote", ex -> {
+                String q = ex.getRequestURI().getQuery();
+                long amt = 850_000;
+                for (String part : q == null ? new String[0] : q.split("&")) {
+                    if (part.startsWith("amount=")) amt = Long.parseLong(part.substring(7));
+                }
+                long usd = Math.max(1L, Math.round(amt * 0.012));
+                reply(ex, 200, Map.of("transactionAmount", amt, "transactionCurrency", "inr",
+                        "billingAmount", usd, "billingCurrency", "usd",
+                        "conversionRate", "70120000", "markupBps", 200));
+            });
+            s.createContext("/v3/checkout-sessions", ex -> {
+                String path = ex.getRequestURI().getPath();
+                if (ex.getRequestMethod().equals("POST")) {
+                    RAILPAY_SESSION_CREATES.incrementAndGet();
+                    JsonNode req = JSON.readTree(ex.getRequestBody());
+                    long amt = req.path("amount").asLong();
+                    long usd = Math.max(1L, Math.round(amt * 0.012));
+                    String csId = "cs_test_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+                    Map<String, Object> session = new java.util.HashMap<>();
+                    session.put("id", csId);
+                    session.put("object", "checkout_session");
+                    session.put("status", "open");
+                    session.put("amount", amt);
+                    session.put("currency", "inr");
+                    session.put("billingAmount", usd);
+                    session.put("billingCurrency", "usd");
+                    session.put("conversionRate", "70120000");
+                    session.put("url", "/hosted/checkout/" + csId);
+                    RAILPAY_SESSIONS.put(csId, session);
+                    reply(ex, 201, session);
+                    return;
+                }
+                String id = path.substring("/v3/checkout-sessions/".length());
+                Map<String, Object> found = RAILPAY_SESSIONS.get(id);
+                reply(ex, found == null ? 404 : 200, found);
+            });
+            s.createContext("/v3/payments/", ex -> {
+                String id = ex.getRequestURI().getPath().substring("/v3/payments/".length());
+                Map<String, Object> found = RAILPAY_PAYMENTS.get(id);
+                reply(ex, found == null ? 404 : 200, found);
             });
             s.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
             s.start();

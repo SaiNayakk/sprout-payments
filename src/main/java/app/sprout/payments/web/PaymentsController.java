@@ -5,17 +5,23 @@ import app.sprout.payments.domain.ApiException;
 import app.sprout.payments.domain.AutoPay;
 import app.sprout.payments.domain.AutoPay.Debit;
 import app.sprout.payments.domain.AutoPay.Mandate;
+import app.sprout.payments.domain.CardTopUps;
+import app.sprout.payments.domain.CardTopUps.TopUp;
 import app.sprout.payments.domain.ErrorCode;
 import app.sprout.payments.domain.Money;
 import app.sprout.payments.domain.Payments;
 import app.sprout.payments.domain.Payments.Created;
 import app.sprout.payments.domain.Payments.Deposit;
 import app.sprout.payments.domain.Payments.Withdrawal;
+import app.sprout.payments.domain.RailpaySignature;
 import app.sprout.payments.domain.Upstreams;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -50,14 +56,19 @@ public class PaymentsController {
 
     private final Payments payments;
     private final AutoPay autoPay;
+    private final CardTopUps cardTopUps;
     private final PaymentsProperties props;
     private final ObjectMapper json;
+    private final Clock clock;
 
-    public PaymentsController(Payments payments, AutoPay autoPay, PaymentsProperties props, ObjectMapper json) {
+    public PaymentsController(Payments payments, AutoPay autoPay, CardTopUps cardTopUps,
+                              PaymentsProperties props, ObjectMapper json, Clock clock) {
         this.payments = payments;
         this.autoPay = autoPay;
+        this.cardTopUps = cardTopUps;
         this.props = props;
         this.json = json;
+        this.clock = clock;
     }
 
     @GetMapping("/v1/balance")
@@ -182,6 +193,92 @@ public class PaymentsController {
         return ResponseEntity.noContent().build();
     }
 
+    // ── card top-ups (Railpay) ───────────────────────────────────────────────
+
+    @GetMapping("/v1/card-topups/config")
+    public Map<String, Object> cardTopUpConfig() {
+        return Map.of("enabled", cardTopUps.enabled());
+    }
+
+    @GetMapping("/v1/card-topups/quote")
+    public Map<String, Object> cardTopUpQuote(@RequestHeader(value = "X-User-Id", required = false) String user,
+                                              @RequestParam String amount) {
+        userId(user);
+        CardTopUps.Quote q = cardTopUps.quote(amount);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("enabled", true);
+        out.put("inrAmount", Money.rupees(q.inrPaise()));
+        out.put("usdAmount", Money.rupees(q.usdCents()));
+        if (q.conversionRate() != null) {
+            out.put("conversionRate", q.conversionRate());
+        }
+        out.put("markupBps", q.markupBps());
+        return out;
+    }
+
+    @PostMapping("/v1/card-topups")
+    public ResponseEntity<Map<String, Object>> createCardTopUp(
+            @RequestHeader(value = "X-User-Id", required = false) String user,
+            @RequestHeader(value = "Idempotency-Key", required = false) String key,
+            @RequestHeader(value = "Origin", required = false) String origin,
+            @RequestBody MoneyRequest req) {
+        CardTopUps.Created c = cardTopUps.create(userId(user), key, req.amount(), origin);
+        return ResponseEntity.status(c.created() ? HttpStatus.CREATED : HttpStatus.OK).body(dto(c.value()));
+    }
+
+    @GetMapping("/v1/card-topups")
+    public Map<String, Object> cardTopUps(@RequestHeader(value = "X-User-Id", required = false) String user) {
+        return Map.of("topUps", cardTopUps.list(userId(user)).stream().map(PaymentsController::dto).toList());
+    }
+
+    @GetMapping("/v1/card-topups/{id}")
+    public Map<String, Object> cardTopUp(@RequestHeader(value = "X-User-Id", required = false) String user,
+                                         @PathVariable UUID id) {
+        return dto(cardTopUps.mine(userId(user), id));
+    }
+
+    @PostMapping("/v1/card-topups/{id}/sync")
+    public Map<String, Object> syncCardTopUp(@RequestHeader(value = "X-User-Id", required = false) String user,
+                                             @PathVariable UUID id) {
+        return dto(cardTopUps.sync(userId(user), id));
+    }
+
+    @GetMapping("/v1/card-topups/{id}/return")
+    public ResponseEntity<?> cardTopUpReturn(@PathVariable UUID id,
+                                             @RequestParam(value = "session_id", required = false) String sessionId,
+                                             @RequestParam(value = "payment_id", required = false) String paymentId,
+                                             @RequestHeader(value = "Accept", required = false) String accept) {
+        TopUp updated = cardTopUps.handleReturn(id, sessionId, paymentId);
+        if (accept != null && accept.contains("application/json")) {
+            return ResponseEntity.ok(dto(updated));
+        }
+        return ResponseEntity.status(HttpStatus.FOUND)
+                .location(URI.create("/money?cardTopUp=" + updated.id() + "&status=" + updated.status()))
+                .build();
+    }
+
+    @PostMapping("/internal/v1/railpay-events")
+    public ResponseEntity<Void> railpayEvent(@RequestHeader(value = "Railpay-Signature", required = false) String signature,
+                                             @RequestHeader(value = "Railpay-Event-Id", required = false) String eventId,
+                                             @RequestBody(required = false) String body) throws Exception {
+        String secret = props.cardrail() == null ? null : props.cardrail().webhookSecret();
+        int tolerance = props.cardrail() == null ? 300 : props.cardrail().effectiveToleranceSeconds();
+        if (!RailpaySignature.verify(secret, signature, body, clock.instant(), Duration.ofSeconds(tolerance))) {
+            throw new ApiException(ErrorCode.INVALID_SIGNATURE, "This doesn't carry Railpay's signature.");
+        }
+        JsonNode event = json.readTree(body);
+        String resolvedEventId = eventId != null && !eventId.isBlank() ? eventId : event.path("id").asText("");
+        String type = event.path("type").asText("");
+        JsonNode data = event.path("data");
+        try {
+            cardTopUps.receiveEvent(resolvedEventId, type, data);
+        } catch (Upstreams.Unreachable | IllegalStateException ex) {
+            log.warn("Couldn't apply Railpay event {} now ({}); Railpay will retry", resolvedEventId, ex.getMessage());
+            throw Upstreams.unavailable();
+        }
+        return ResponseEntity.noContent().build();
+    }
+
     static String sign(String secret, String body) throws Exception {
         Mac mac = Mac.getInstance("HmacSHA256");
         mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
@@ -252,6 +349,40 @@ public class PaymentsController {
         }
         m.put("createdAt", w.createdAt().toString());
         m.put("updatedAt", w.updatedAt().toString());
+        return m;
+    }
+
+    static Map<String, Object> dto(TopUp t) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", t.id().toString());
+        m.put("amount", Money.rupees(t.amountPaise()));
+        if (t.usdCents() != null) {
+            m.put("usdAmount", Money.rupees(t.usdCents()));
+        }
+        if (t.conversionRate() != null) {
+            m.put("conversionRate", t.conversionRate());
+        }
+        m.put("status", t.status());
+        if (t.checkoutUrl() != null) {
+            m.put("checkoutUrl", t.checkoutUrl());
+        }
+        if (t.railpaySessionId() != null) {
+            m.put("railpaySessionId", t.railpaySessionId());
+        }
+        if (t.railpayPaymentId() != null) {
+            m.put("railpayPaymentId", t.railpayPaymentId());
+        }
+        if (t.refundedPaise() > 0) {
+            m.put("refundedAmount", Money.rupees(t.refundedPaise()));
+        }
+        if (t.disputeStatus() != null) {
+            m.put("disputeStatus", t.disputeStatus());
+        }
+        if (t.failureReason() != null) {
+            m.put("failureReason", t.failureReason());
+        }
+        m.put("createdAt", t.createdAt().toString());
+        m.put("updatedAt", t.updatedAt().toString());
         return m;
     }
 }
